@@ -1,0 +1,9 @@
+/data/
+/sessions/
+/work/
+/outputs/
+*.exe
+*.pdb
+*.zip
+*.part
+*.tmp
