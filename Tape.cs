@@ -62,6 +62,7 @@ public static class Ingest {
     public static string Import(string file,string dir,Action<string> progress,Action checkpoint=null,Action<string> installed=null){
         Directory.CreateDirectory(dir);
         string tmp=Path.Combine(dir,Guid.NewGuid()+".tmp");
+        string directionFile=tmp+".cvd.tmp";
         try {
             long first=0,last=-1,count=0;
             var minutes=new List<Bar>(); Bar bar=new Bar();
@@ -70,9 +71,10 @@ public static class Ingest {
                 var entries=zip==null?null:zip.Entries.Where(e=>e.Name.EndsWith(".csv",StringComparison.OrdinalIgnoreCase)).ToArray();
                 if(entries!=null&&entries.Length!=1)throw new Exception("每个 ZIP 应包含一个逐笔 CSV。");
                 using(var reader=new StreamReader(zip==null?(Stream)raw:entries[0].Open()))
+                using(var directions=new DirectionWriter(directionFile))
                 using(var w=new BinaryWriter(new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None,131072))){
                     w.Write(Magic);w.Write(0L);w.Write(0L);w.Write(0L);
-                    int ti=4,pi=1,qi=2,line=0;bool schema=false;
+                    int ti=4,pi=1,qi=2,line=0,sideColumn=5;bool schema=false,makerColumn=true;
                     string row;
                     while((row=reader.ReadLine())!=null){
                         line++;if(checkpoint!=null&&(line&4095)==1)checkpoint();if(string.IsNullOrWhiteSpace(row))continue;
@@ -83,16 +85,24 @@ public static class Ingest {
                             if(cols.Contains("price")){
                                 if(cols.Any(c=>c.Contains("agg")||c=="first_trade_id"))throw new Exception("请选择 trades 原始成交文件。");
                                 ti=Array.FindIndex(cols,c=>c=="timestamp"||c=="time");
+                                sideColumn=Array.FindIndex(cols,c=>c.Replace("_","")=="isbuyermaker");
+                                makerColumn=sideColumn>=0;
+                                if(!makerColumn)sideColumn=Array.FindIndex(cols,c=>c=="side"||c=="taker_side");
                                 qi=Array.FindIndex(cols,c=>c=="qty"||c=="quantity"||c=="size"||c=="volume");pi=Array.IndexOf(cols,"price");
                                 if(ti<0||qi<0)throw new Exception("CSV 表头需要 timestamp/time、price、qty。");continue;
                             }
                             if(a.Length!=6&&a.Length!=7)throw new Exception("无表头文件必须是 Binance trades 格式。");
-                            bool maker;if(!bool.TryParse(a[5],out maker))throw new Exception("无表头文件的列与 Binance trades 不符。");
+                            if(DirectionWriter.Parse(a[5],true)==0)throw new Exception("无表头文件的列与 Binance trades 不符。");
                         }
                         Tick x;
                         try{x=new Tick(Stamp(a[ti].Trim('"')),Number(a[pi].Trim('"')),Number(a[qi].Trim('"')));}catch{throw new Exception("CSV 第 "+line+" 行的时间、价格或数量无效。");}
                         if(x.T<last)throw new Exception("CSV 第 "+line+" 行时间倒序，请先按时间和成交顺序排序。");
                         if(count==0)first=x.T;last=x.T;
+                        if(sideColumn>=0){
+                            int side=sideColumn<a.Length?DirectionWriter.Parse(a[sideColumn],makerColumn):0;
+                            if(side==0)throw new FormatException("CSV 第 "+line+" 行的主动方向无效，请检查 isBuyerMaker 或 side 列。");
+                            directions.Add(count,x,side);
+                        }
                         w.Write(x.T);w.Write(x.P);w.Write(x.Q);
                         var b=new Bar(x.T/Time.Minute*Time.Minute,count,x);
                         if(count==0||bar.T!=b.T){if(count>0)minutes.Add(bar);bar=b;}else bar.Add(b);
@@ -100,6 +110,7 @@ public static class Ingest {
                     }
                     if(count==0)throw new Exception("文件没有成交。");
                     minutes.Add(bar);w.Write(minutes.Count);foreach(var b in minutes)WriteBar(w,b);
+                    directions.Finish(count);
                     w.Seek(4,SeekOrigin.Begin);w.Write(count);w.Write(first);w.Write(last);
                 }
             }
@@ -110,24 +121,34 @@ public static class Ingest {
                     if(a==first&&b==last&&new FileInfo(f).Length==new FileInfo(tmp).Length){
                         using(var h=System.Security.Cryptography.SHA256.Create())
                         using(var oldFile=File.OpenRead(f))using(var newFile=File.OpenRead(tmp))
-                        if(h.ComputeHash(oldFile).SequenceEqual(h.ComputeHash(newFile))){if(installed!=null)installed(f);return "相同数据已缓存";}
+                        if(h.ComputeHash(oldFile).SequenceEqual(h.ComputeHash(newFile))){
+                            DirectionWriter.Install(directionFile,f);
+                            if(installed!=null)installed(f);return "相同数据已缓存";
+                        }
                     }
                     throw new Exception("此时间范围与已缓存数据重叠，请选择不重叠的文件。");
                 }
             }
-            if(checkpoint!=null)checkpoint();File.Move(tmp,dst);if(installed!=null)installed(dst);return count.ToString("N0")+" 笔";
-        } finally {if(File.Exists(tmp))File.Delete(tmp);}
+            if(checkpoint!=null)checkpoint();
+            File.Move(tmp,dst);
+            try{DirectionWriter.Install(directionFile,dst);}
+            catch{File.Delete(dst);throw;}
+            if(installed!=null)installed(dst);return count.ToString("N0")+" 笔";
+        } finally {if(File.Exists(tmp))File.Delete(tmp);if(File.Exists(directionFile))File.Delete(directionFile);}
     }
 }
 public class Tape:IDisposable {
     class Part {public BinaryReader R;public long Start,End;}
     readonly List<Part> parts=new List<Part>();
+    internal readonly List<string> Files=new List<string>();
     public readonly List<Bar> Minutes=new List<Bar>();
     public long Count;
     long cachedIndex=-1;Tick cached;
-    public Tape(string dir){
+    public Tape(string dir,Func<string,bool> include=null){
         try{
             foreach(var f in Directory.GetFiles(dir,"*.tape").OrderBy(f=>long.Parse(Path.GetFileNameWithoutExtension(f).Split('_')[0]))){
+                if(include!=null&&!include(f))continue;
+                Files.Add(f);
                 var r=new BinaryReader(new FileStream(f,FileMode.Open,FileAccess.Read,FileShare.Read,131072));
                 var part=new Part{R=r,Start=Count};parts.Add(part);
                 if(r.ReadInt32()!=Ingest.Magic)throw new IOException("缓存格式错误。");

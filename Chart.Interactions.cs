@@ -5,24 +5,28 @@ using System.Windows.Forms;
 
 namespace TickReplay {
 public class PaneSettings {
+    public int ContractHeight=80,SpotHeight=80;
+    public bool ContractFolded,SpotFolded,CvdResized;
     public int RsiHeight=82,MacdHeight=82,VolumeHeight=64;
     public bool RsiFolded,MacdFolded,VolumeFolded;
     public double Spacing=8;
 }
 public partial class Chart {
-    enum Gesture { None,Pan,Handle,Move,Protection,RsiSize,MacdSize,VolumeSize }
+    enum Gesture { None,Pan,Handle,Move,Protection,RsiSize,MacdSize,VolumeSize,ContractSize,SpotSize }
     Gesture gesture;
     public PaneSettings Panes=new PaneSettings();
     public Color NewColor=Accent;
     public Action<Chart> Activated;
     public Action Finished,PauseForProtection;
     public Action<double,double> ApplyProtection;
+    public Action<Drawing> PlaceDrawing;
     public Drawing Selected{get{return selected;}}
     Drawing selected,preview;
     bool follow=true,firstHandle,stopHandle;
     int dragBar,initialHeight;
     double dragLeft,dragPrice,proposed;
     Rectangle rsiPane,macdPane,volumePane,stopTag,targetTag;
+    Rectangle contractPane,spotPane;
     const int Header=21;
     public const string RiskTool="盈亏比";
     bool goalHandle;
@@ -53,19 +57,27 @@ public partial class Chart {
     void LayoutPanes(){
         dx=Math.Max(3,Math.Min(52,Panes.Spacing));
         int available=Math.Max(0,Height-47),budget=Math.Max(0,available-58);
+        if(ContractCvd!=null&&!Panes.CvdResized)budget=Math.Min(budget,available*7/10);
         int rh=ShowRsi?(Panes.RsiFolded?Header:Math.Max(Header+16,Panes.RsiHeight)):0;
         int mh=ShowMacd?(Panes.MacdFolded?Header:Math.Max(Header+16,Panes.MacdHeight)):0;
         int vh=ShowVolume?(Panes.VolumeFolded?Header:Math.Max(Header+16,Panes.VolumeHeight)):0;
-        if(rh+mh+vh>budget){
-            int rmin=Math.Min(Header,rh),mmin=Math.Min(Header,mh),vmin=Math.Min(Header,vh);
-            double scale=Math.Max(0,budget-rmin-mmin-vmin)/(double)Math.Max(1,rh+mh+vh-rmin-mmin-vmin);
-            rh=rmin+(int)((rh-rmin)*scale);mh=mmin+(int)((mh-mmin)*scale);vh=vmin+(int)((vh-vmin)*scale);
+        int fh=ContractCvd==null?0:Panes.ContractFolded?Header:Math.Max(Header+16,Panes.ContractHeight);
+        int sh=SpotCvd==null?0:Panes.SpotFolded?Header:Math.Max(Header+16,Panes.SpotHeight);
+        int sum=rh+mh+vh+fh+sh;
+        if(sum>budget){
+            int headers=Math.Min(Header,rh)+Math.Min(Header,mh)+Math.Min(Header,vh)+Math.Min(Header,fh)+Math.Min(Header,sh);
+            double scale=Math.Max(0,budget-headers)/(double)Math.Max(1,sum-headers);
+            rh=ScaledPane(rh,scale);mh=ScaledPane(mh,scale);vh=ScaledPane(vh,scale);
+            fh=ScaledPane(fh,scale);sh=ScaledPane(sh,scale);
         }
-        price=new Rectangle(8,23,Width-91,Math.Max(20,available-rh-mh-vh));
+        price=new Rectangle(8,23,Width-91,Math.Max(20,available-rh-mh-vh-fh-sh));
         volumePane=new Rectangle(price.Left,price.Bottom,Width-price.Left-2,vh);
         rsiPane=new Rectangle(price.Left,volumePane.Bottom,Width-price.Left-2,rh);
         macdPane=new Rectangle(price.Left,rsiPane.Bottom,Width-price.Left-2,mh);
+        contractPane=new Rectangle(price.Left,macdPane.Bottom,Width-price.Left-2,fh);
+        spotPane=new Rectangle(price.Left,contractPane.Bottom,Width-price.Left-2,sh);
     }
+    static int ScaledPane(int height,double scale){return height<=Header?height:Header+(int)((height-Header)*scale);}
     void PaintPane(Graphics g,Rectangle pane,bool rsi){
         bool folded=rsi?Panes.RsiFolded:Panes.MacdFolded;
         Fill(g,Color.FromArgb(24,33,43),pane.X,pane.Y,pane.Width,Header);
@@ -159,7 +171,8 @@ public partial class Chart {
         }else{anchor.B=t;anchor.Q=p;}
         if(anchor.Kind=="成交量分布")Profile(anchor);
         Drawing added=anchor;Drawings.Add(added);anchor=null;
-        if(Finished!=null)Finished();selected=added;Notice("已选中画线 · 拖动端点调整，Delete 删除");Invalidate();
+        if(Finished!=null)Finished();selected=added;
+        Notice(added.Kind==RiskTool?"右键盈亏比区域可按图下单 · 拖动端点调整":"已选中画线 · 拖动端点调整，Delete 删除");Invalidate();
     }
     void BeginEdit(Drawing d,Point p){
         selected=d;down=p;dragBar=BarAt(p.X);dragPrice=ValueAt(p.Y);preview=d.Copy();
@@ -187,6 +200,13 @@ public partial class Chart {
     }
     void PaintProtection(Graphics g){
         stopTag=targetTag=Rectangle.Empty;
+        if(Account!=null&&Account.PendingPlan!=null){
+            var plan=Account.PendingPlan;
+            if(plan.IsStop&&!Account.Triggered)PendingLine(g,plan.Trigger,"触发",Color.Gold);
+            if(plan.IsLimit)PendingLine(g,plan.Limit,"限价",Accent);
+            PendingLine(g,plan.Stop,"预设止损",Down);
+            PendingLine(g,plan.Target,"预设止盈",Up);
+        }
         if(Account==null||Account.Qty==0)return;
         double sl=gesture==Gesture.Protection&&stopHandle?proposed:Account.Stop;
         double tp=gesture==Gesture.Protection&&!stopHandle?proposed:Account.Target;
@@ -204,6 +224,13 @@ public partial class Chart {
             if(i==1)stopTag=box;if(i==2)targetTag=box;
         }
     }
+    void PendingLine(Graphics g,double value,string name,Color color){
+        if(value<=0||value<ymin||value>ymax)return;
+        float y=Y(value);
+        using(var pen=new Pen(color){DashStyle=System.Drawing.Drawing2D.DashStyle.Dash})
+            g.DrawLine(pen,price.Left,y,price.Right,y);
+        Label(g,name+" "+Num(value),price.Left+5,Math.Max(price.Top,y-17),color,true);
+    }
     int ProtectionHit(Point p){
         if(Account==null||Account.Qty==0||!price.Contains(p))return 0;
         if(stopTag.Contains(p))return 1;if(targetTag.Contains(p))return 2;
@@ -219,11 +246,14 @@ public partial class Chart {
         }
         if(d!=null){
             selected=d;Invalidate();
+            if(d.Kind==RiskTool&&PlaceDrawing!=null){
+                menu.Items.Add("按盈亏比图下单…",null,(s,e)=>PlaceDrawing(d));
+            }
             menu.Items.Add("画线颜色…",null,(s,e)=>{using(var dlg=new ColorDialog{Color=Ink(d),FullOpen=true})if(dlg.ShowDialog(this)==DialogResult.OK){d.Argb=dlg.Color.ToArgb();Invalidate();}});
             menu.Items.Add("删除这条画线",null,(s,e)=>DeleteSelection());
         }
         if(menu.Items.Count==0){menu.Dispose();return;}
-        if(Account!=null&&Account.Qty!=0&&PauseForProtection!=null)PauseForProtection();
+        if(PauseForProtection!=null&&((Account!=null&&Account.Qty!=0)||(d!=null&&d.Kind==RiskTool)))PauseForProtection();
         menu.Closed+=(s,e)=>BeginInvoke((Action)menu.Dispose);menu.Show(this,p);
     }
     protected override void OnMouseWheel(MouseEventArgs e){
@@ -234,6 +264,15 @@ public partial class Chart {
     }
     protected override void OnMouseLeave(EventArgs e){hover=new Point(-1,-1);Invalidate();}
     bool AtSplit(Point p,Rectangle pane,bool folded){return !folded&&pane.Height>0&&Math.Abs(p.Y-pane.Top)<=3;}
+    void CapturePaneHeights(){
+        if(ContractCvd==null)return;
+        Panes.CvdResized=true;
+        if(rsiPane.Height>Header)Panes.RsiHeight=rsiPane.Height;
+        if(macdPane.Height>Header)Panes.MacdHeight=macdPane.Height;
+        if(volumePane.Height>Header)Panes.VolumeHeight=volumePane.Height;
+        if(contractPane.Height>Header)Panes.ContractHeight=contractPane.Height;
+        if(spotPane.Height>Header)Panes.SpotHeight=spotPane.Height;
+    }
     bool PaneHeader(Point p,Rectangle pane){return pane.Height>0&&p.Y>=pane.Top&&p.Y<pane.Top+Header&&p.X<=pane.Left+160;}
     protected override void OnMouseDown(MouseEventArgs e){
         Focus();if(Activated!=null)Activated(this);
@@ -242,9 +281,21 @@ public partial class Chart {
         if(e.Button==MouseButtons.Middle&&price.Contains(e.Location)){down=e.Location;dragLeft=left;gesture=Gesture.Pan;Capture=true;return;}
         if(e.Button!=MouseButtons.Left)return;
         down=e.Location;
+        if(AtSplit(down,contractPane,Panes.ContractFolded)||AtSplit(down,spotPane,Panes.SpotFolded)){
+            CapturePaneHeights();
+            bool spot=AtSplit(down,spotPane,Panes.SpotFolded);
+            gesture=spot?Gesture.SpotSize:Gesture.ContractSize;
+            initialHeight=spot?spotPane.Height:contractPane.Height;
+            Capture=true;return;
+        }
+        if(PaneHeader(down,contractPane)){Panes.ContractFolded=!Panes.ContractFolded;Invalidate();return;}
+        if(PaneHeader(down,spotPane)){Panes.SpotFolded=!Panes.SpotFolded;Invalidate();return;}
+        if(contractPane.Contains(down)||spotPane.Contains(down)){
+            dragLeft=left;gesture=Gesture.Pan;Capture=true;return;
+        }
         bool rs=AtSplit(down,rsiPane,Panes.RsiFolded),ms=AtSplit(down,macdPane,Panes.MacdFolded);
         bool vs=AtSplit(down,volumePane,Panes.VolumeFolded);
-        if(rs||ms||vs){gesture=rs?Gesture.RsiSize:ms?Gesture.MacdSize:Gesture.VolumeSize;initialHeight=rs?rsiPane.Height:ms?macdPane.Height:volumePane.Height;Capture=true;return;}
+        if(rs||ms||vs){CapturePaneHeights();gesture=rs?Gesture.RsiSize:ms?Gesture.MacdSize:Gesture.VolumeSize;initialHeight=rs?rsiPane.Height:ms?macdPane.Height:volumePane.Height;Capture=true;return;}
         if(PaneHeader(down,volumePane)){Panes.VolumeFolded=!Panes.VolumeFolded;Invalidate();return;}
         if(PaneHeader(down,rsiPane)){Panes.RsiFolded=!Panes.RsiFolded;Invalidate();return;}
         if(PaneHeader(down,macdPane)){Panes.MacdFolded=!Panes.MacdFolded;Invalidate();return;}
@@ -265,13 +316,20 @@ public partial class Chart {
             case Gesture.Pan: PlaceLeft(dragLeft-(e.X-down.X)/dx);break;
             case Gesture.Handle:case Gesture.Move: MoveDrawing(hover);break;
             case Gesture.Protection: proposed=DragLevel(e.Y);break;
-            case Gesture.RsiSize:case Gesture.MacdSize:case Gesture.VolumeSize:
-                int other=(gesture==Gesture.RsiSize?0:rsiPane.Height)+(gesture==Gesture.MacdSize?0:macdPane.Height)+(gesture==Gesture.VolumeSize?0:volumePane.Height);
+            case Gesture.RsiSize:case Gesture.MacdSize:case Gesture.VolumeSize:case Gesture.ContractSize:case Gesture.SpotSize:
+                int other=(gesture==Gesture.RsiSize?0:rsiPane.Height)+(gesture==Gesture.MacdSize?0:macdPane.Height)+(gesture==Gesture.VolumeSize?0:volumePane.Height)
+                    +(gesture==Gesture.ContractSize?0:contractPane.Height)+(gesture==Gesture.SpotSize?0:spotPane.Height);
                 int size=Math.Max(Header+18,Math.Min(Math.Max(Header+18,Height-47-58-other),initialHeight+down.Y-e.Y));
-                if(gesture==Gesture.RsiSize)Panes.RsiHeight=size;else if(gesture==Gesture.MacdSize)Panes.MacdHeight=size;else Panes.VolumeHeight=size;break;
+                if(gesture==Gesture.RsiSize)Panes.RsiHeight=size;
+                else if(gesture==Gesture.MacdSize)Panes.MacdHeight=size;
+                else if(gesture==Gesture.ContractSize)Panes.ContractHeight=size;
+                else if(gesture==Gesture.SpotSize)Panes.SpotHeight=size;
+                else Panes.VolumeHeight=size;
+                break;
         }
         bool split=AtSplit(hover,volumePane,Panes.VolumeFolded)||AtSplit(hover,rsiPane,Panes.RsiFolded)||AtSplit(hover,macdPane,Panes.MacdFolded);
-        Cursor=gesture==Gesture.Protection||gesture==Gesture.RsiSize||gesture==Gesture.MacdSize||gesture==Gesture.VolumeSize||split||ProtectionHit(hover)!=0?Cursors.SizeNS:
+        split=split||AtSplit(hover,contractPane,Panes.ContractFolded)||AtSplit(hover,spotPane,Panes.SpotFolded);
+        Cursor=gesture==Gesture.Protection||gesture==Gesture.RsiSize||gesture==Gesture.MacdSize||gesture==Gesture.VolumeSize||gesture==Gesture.ContractSize||gesture==Gesture.SpotSize||split||ProtectionHit(hover)!=0?Cursors.SizeNS:
             gesture==Gesture.Pan||gesture==Gesture.Move?Cursors.Hand:Tool!="浏览"?Cursors.Cross:Cursors.Default;
         Invalidate();
     }

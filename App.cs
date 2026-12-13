@@ -10,6 +10,7 @@ using System.Xml.Serialization;
 
 namespace TickReplay {
 public class Session {
+    public string CvdSpot;
     public string Key,ProjectName,RunName;public long T,Ordinal,Started;public double MarkPrice;public Broker Broker;
     public PaneSettings View1,View2;
     public string Frame1="1m",Frame2="15m";public List<Drawing> Draw1,Draw2;
@@ -21,7 +22,10 @@ public partial class App:Form {
     readonly ComboBox[] frames={new ComboBox(),new ComboBox()};
     readonly Label title=new Label(),clock=new Label(),account=new Label(),status=new Label();
     readonly NumericUpDown qty=Num(.00000001m,100000000,0.01m,8),stop=Num(0,1000000000,0,8),target=Num(0,1000000000,0,8);
-    readonly ComboBox speed=new ComboBox();Button play;
+    static readonly double[] PlaybackRates={0.25,0.5,1,2,5,10,30,60,300,1000};
+    readonly TrackBar speed=new TrackBar();
+    readonly Label speedLabel=Lab("1×");
+    Button play;
     Chart activeChart;
     readonly System.Collections.Generic.Dictionary<string,Button> drawButtons=new System.Collections.Generic.Dictionary<string,Button>();
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer{Interval=40};
@@ -40,12 +44,15 @@ public partial class App:Form {
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,RowCount=7,ColumnCount=1,Padding=new Padding(10,5,10,4)};
         for(int i=0;i<7;i++)layout.RowStyles.Add(new RowStyle(i==3?SizeType.Percent:SizeType.AutoSize,i==3?100:0));Controls.Add(layout);
         var head=Row();title.Font=new Font(Font.FontFamily,13,FontStyle.Bold);title.AutoSize=true;title.ForeColor=Chart.Up;title.Margin=new Padding(3,4,12,0);
-        head.Controls.AddRange(new Control[]{title,Btn("行情数据",()=>Guard(Data)),Btn("新建回测",()=>Guard(NewSession)),Btn("项目管理",()=>Guard(Projects)), Btn("统计与曲线",()=>Guard(()=>{Require();Pause(true);using(var j=new Journal(broker,last,key)){if(runId!=null)j.Text+=" · "+projectName+" / "+runName;j.ShowDialog(this);}})),Btn("操作说明",()=>Process.Start(Path.Combine(Base,"使用说明.txt")))});layout.Controls.Add(head,0,0);
+        head.Controls.AddRange(new Control[]{title,Btn("行情数据",()=>Guard(Data)),Btn("新建回测",()=>Guard(NewSession)),Btn("项目管理",()=>Guard(Projects)),
+            Btn("交易记录 · 统计与曲线",()=>Guard(()=>{Require();Pause(true);using(var j=new Journal(broker,last,key,Save)){if(runId!=null)j.Text+=" · "+projectName+" / "+runName;j.ShowDialog(this);}})),
+            Btn("操作说明",()=>Process.Start(Path.Combine(Base,"使用说明.txt")))});layout.Controls.Add(head,0,0);
         var replay=Row();play=Btn("播放",()=>Guard(Toggle));
-        speed.DropDownStyle=ComboBoxStyle.DropDownList;speed.Width=76;foreach(var s in new[]{"0.25","0.5","1","2","5","10","30","60","300","1000"})speed.Items.Add(s);speed.SelectedItem="1";
-        speed.SelectedIndexChanged+=(s,e)=>{rate=double.Parse(speed.Text,CultureInfo.InvariantCulture);simStart=last.T;watch.Restart();};
+        speed.Maximum=PlaybackRates.Length-1;speed.Value=Array.IndexOf(PlaybackRates,1.0);
+        speed.AutoSize=false;speed.Width=134;speed.Height=30;speed.LargeChange=1;
+        speed.AccessibleName="回放速度";speed.ValueChanged+=(s,e)=>ChangeSpeed();
         clock.AutoSize=true;clock.Margin=new Padding(10,6,0,0);
-        replay.Controls.AddRange(new Control[]{play,Btn("下一笔",()=>Guard(Step)),Btn("下一根主图 K 线",()=>Guard(NextBar)),Lab("速度 ×"),speed,clock});layout.Controls.Add(replay,0,1);
+        replay.Controls.AddRange(new Control[]{play,Btn("下一笔",()=>Guard(Step)),Btn("下一根主图 K 线",()=>Guard(NextBar)),Lab("速度 ↑↓"),speed,speedLabel,clock});layout.Controls.Add(replay,0,1);
         activeChart=charts[0];
         var tools=Row();
         tools.Controls.Add(Lab("画线工具"));
@@ -60,6 +67,8 @@ public partial class App:Form {
             ck.CheckedChanged+=(s,e)=>{foreach(var c in charts){if(name.StartsWith("EMA"))c.ShowEma=ck.Checked;if(name.StartsWith("RSI"))c.ShowRsi=ck.Checked;if(name.StartsWith("MACD"))c.ShowMacd=ck.Checked;if(name=="成交量")c.ShowVolume=ck.Checked;c.Invalidate();}
                 if(name=="双图"){chartLayout.ColumnStyles[0].Width=ck.Checked?52:100;chartLayout.ColumnStyles[1].Width=ck.Checked?48:0;chartLayout.GetControlFromPosition(1,0).Visible=ck.Checked;}};
         }
+        cvdButton=Btn("CVD…",()=>Guard(ConfigureCvd));
+        tools.Controls.Add(cvdButton);
         layout.Controls.Add(tools,0,2);
         chartLayout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,BackColor=Chart.Grid,Padding=new Padding(1)};
         chartLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,52));chartLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,48));layout.Controls.Add(chartLayout,0,3);
@@ -77,11 +86,23 @@ public partial class App:Form {
             charts[id].Activated=c=>{if(activeChart!=c)activeChart.ClearSelection();activeChart=c;};
             charts[id].Finished=()=>SelectTool("浏览");
             charts[id].PauseForProtection=()=>Pause(false);
+            charts[id].PlaceDrawing=d=>Guard(()=>ShowTicket(d));
             charts[id].ApplyProtection=(sl,tp)=>Guard(()=>ChangeProtection(sl,tp));panel.Controls.Add(charts[id],0,1);chartLayout.Controls.Add(panel,k,0);
         }
-        var orders=Row();orders.Controls.AddRange(new Control[]{Lab("数量"),qty,Lab("止损价"),stop,Lab("止盈价"),target,Btn("买入开多",()=>Guard(()=>Order(1))),Btn("卖出开空",()=>Guard(()=>Order(-1))),Btn("持仓止盈止损…",()=>Guard(EditProtection)),Btn("市价平仓",()=>Guard(()=>Order(2))),Btn("撤待成交单",()=>Guard(()=>{Require();broker.Pending=0;broker.Message="待成交单已撤销";UpdateAll();Save();}))});layout.Controls.Add(orders,0,4);
+        var orders=Row();
+        var ticket=Btn("以损定仓 / 挂单…",()=>Guard(()=>ShowTicket(null)));
+        ticket.BackColor=Color.FromArgb(42,80,121);
+        orders.Controls.AddRange(new Control[]{ticket,Lab("数量"),qty,Lab("止损价"),stop,Lab("止盈价"),target,
+            Btn("买入开多",()=>Guard(()=>Order(1))),Btn("卖出开空",()=>Guard(()=>Order(-1))),
+            Btn("持仓止盈止损…",()=>Guard(EditProtection)),Btn("市价平仓",()=>Guard(()=>Order(2))),
+            Btn("撤待成交单",()=>Guard(()=>{Require();broker.CancelOrder();UpdateAll();Save();}))});
+        layout.Controls.Add(orders,0,4);
         account.AutoSize=true;account.Margin=new Padding(8,6,0,3);layout.Controls.Add(account,0,5);status.AutoSize=true;status.ForeColor=Chart.Muted;status.Margin=new Padding(8,3,0,5);layout.Controls.Add(status,0,6);
         timer.Tick+=(s,e)=>Guard(PlayFrame);Shown+=(s,e)=>Guard(Startup);FormClosing+=(s,e)=>{timer.Stop();try{Save();}catch(Exception ex){if(MessageBox.Show("保存失败："+ex.Message+"\n仍要退出？","TickReplay",MessageBoxButtons.YesNo)!=DialogResult.Yes){e.Cancel=true;return;}}if(tape!=null)tape.Dispose();};
+    }
+    protected override void Dispose(bool disposing){
+        if(disposing&&cvdButton!=null&&futuresFlow!=null)ReleaseCvd();
+        base.Dispose(disposing);
     }
     void SelectTool(string k){
         foreach(var c in charts)c.ChooseTool(k);
@@ -138,21 +159,35 @@ public partial class App:Form {
             }
             built=new[]{Series.Build(next,cursor,state.Frame1),Series.Build(next,cursor,state.Frame2)};
         }catch{next.Dispose();throw;}
+        ReleaseCvd();
         if(tape!=null)tape.Dispose();tape=next;idx=cursor;key=selected;broker=state.Broker;last=tape.At(idx);
+        broker.MarkDay(last.T,broker.Equity(last.P));
         runId=id;projectName=state.ProjectName;runName=state.RunName;started=state.Started==0?last.T:state.Started;
         for(int i=0;i<2;i++){var c=charts[i];c.Tape=tape;c.Account=broker;c.S=built[i];frames[i].Text=built[i].Frame;
             c.Panes=(i==0?state.View1:state.View2)??new PaneSettings();
             c.Drawings=(i==0?state.Draw1:state.Draw2)??new List<Drawing>();c.ResetView();}
         string pref=Path.Combine(sessions,"last.txt");File.WriteAllLines(pref+".tmp",id==null?new[]{key}:new[]{key,id});Commit(pref);UpdateAll();Note("滚轮缩放 · 拖动平移 · 空格播放/暂停 · → 逐笔 · 时间均为 UTC");
+        if(state.CvdSpot!=null&&key.StartsWith("UM-")){
+            try{SetCvd(state.CvdSpot);}
+            catch(Exception ex){
+                if(state.CvdSpot.Length>0){
+                    try{SetCvd("");}catch(IOException){ReleaseCvd();}
+                }
+                Note("CVD 未完整恢复："+ex.Message+" 可点击 CVD 重新选择。");
+            }
+        }
     }
     void Rebuild(){last=tape.At(idx);for(int i=0;i<2;i++){Frame(i);charts[i].Account=broker;}UpdateAll();}
-    void Frame(int id){string tf=frames[id].Text.Trim();Time.Duration(tf);if(tape!=null){charts[id].S=Series.Build(tape,idx,tf);charts[id].ResetView();}frames[id].Text=tf;}
+    void Frame(int id){string tf=frames[id].Text.Trim();Time.Duration(tf);if(tape!=null){charts[id].S=Series.Build(tape,idx,tf);charts[id].ResetView();RebuildCvd();}frames[id].Text=tf;}
     void Save(){
         if(tape==null||charts[0].S==null||charts[1].S==null)return;
         var ob=new Session{Key=key,ProjectName=projectName,RunName=runName,Started=started,MarkPrice=last.P,T=last.T,Ordinal=idx-tape.Lower(last.T),Broker=broker,Frame1=charts[0].S.Frame,Frame2=charts[1].S.Frame,Draw1=charts[0].Drawings,Draw2=charts[1].Drawings,View1=charts[0].Panes,View2=charts[1].Panes};
+        ob.CvdSpot=cvdSpot;
         WriteSession(SessionPath(key,runId),ob);saved=DateTime.UtcNow;
     }
     void UpdateAll(){
+        if(futuresFlow!=null)futuresFlow.Advance(idx+1);
+        if(spotFlow!=null)spotFlow.Advance(spotTape.Count,last.T);
         title.Text=key;Text=runId==null?"TickReplay · 自由回测":"TickReplay · "+projectName+" / "+runName;clock.Text=Time.Date(last.T).ToString("yyyy-MM-dd HH:mm:ss.ffffff")+" UTC     最新 "+last.P.ToString("0.########")+"     "+(idx+1).ToString("N0")+" / "+tape.Count.ToString("N0");
         account.Text=string.Format("权益 {0:N2}     余额 {1:N2}     {2}     均价 {3:0.########}     名义价值 {4:N2}     浮盈亏 {5:N2}     最大回撤 {6:P2}     {7}",broker.Equity(last.P),broker.Balance,broker.Qty==0?"空仓":(broker.Qty>0?"多仓 ":"空头 ")+Math.Abs(broker.Qty),broker.Entry,Math.Abs(broker.Qty)*last.P,broker.Floating(last.P),broker.MaxDD,broker.Message);
         foreach(var c in charts)c.Invalidate();
@@ -165,8 +200,17 @@ public partial class App:Form {
         Require();Pause(false);if(idx+1>=tape.Count){Note("已到数据末尾");return;}
         nextBarFrom=charts[0].S.B.Last().T;timer.Start();play.Text="暂停";PlayFrame();
     }
+    long PlaybackTime(){return simStart+(long)(watch.Elapsed.TotalMilliseconds*1000*rate);}
+    void ChangeSpeed(){
+        if(timer.Enabled&&!nextBarFrom.HasValue){
+            simStart=PlaybackTime();
+            watch.Restart();
+        }
+        rate=PlaybackRates[speed.Value];
+        speedLabel.Text=rate.ToString("0.##",CultureInfo.InvariantCulture)+"×";
+    }
     void PlayFrame(){
-        long goal=simStart+(long)(watch.Elapsed.TotalMilliseconds*1000*rate);int budget=20000;
+        long goal=PlaybackTime();int budget=20000;
         while(budget-->0&&idx+1<tape.Count&&(nextBarFrom.HasValue||tape.At(idx+1).T<=goal)){
             Advance();
             if(nextBarFrom.HasValue&&charts[0].S.B.Last().T!=nextBarFrom.Value){Pause(true);break;}
@@ -176,6 +220,11 @@ public partial class App:Form {
     void Order(int side){Require();if(idx>=tape.Count-1)throw new Exception("行情已结束，没有下一笔成交。");broker.Order(side,(double)qty.Value,(double)stop.Value,(double)target.Value,last.P);UpdateAll();Save();}
     protected override bool ProcessCmdKey(ref Message msg,Keys keyData){
         if((ActiveControl is TextBoxBase)||(ActiveControl is NumericUpDown)||(ActiveControl is ComboBox))return base.ProcessCmdKey(ref msg,keyData);
+        if(keyData==Keys.Up||keyData==Keys.Down){
+            int step=keyData==Keys.Up?1:-1;
+            speed.Value=Math.Max(speed.Minimum,Math.Min(speed.Maximum,speed.Value+step));
+            return true;
+        }
         if(keyData==Keys.Delete&&activeChart.Focused){activeChart.DeleteSelection();return true;}if(keyData==Keys.Space){Guard(Toggle);return true;}if(keyData==Keys.Right){Guard(Step);return true;}if(keyData==Keys.Escape){foreach(var c in charts)c.Cancel();return true;}return base.ProcessCmdKey(ref msg,keyData);
     }
     [STAThread] static void Main(){System.Net.ServicePointManager.SecurityProtocol=System.Net.SecurityProtocolType.Tls12;Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);using(var mutex=new System.Threading.Mutex(false,"Local\\TickReplay-"+AppDomain.CurrentDomain.BaseDirectory.GetHashCode())){if(!mutex.WaitOne(0)){MessageBox.Show("此目录的 TickReplay 已经打开。");return;}Application.Run(new App());}}

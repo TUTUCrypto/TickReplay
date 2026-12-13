@@ -48,6 +48,9 @@ public class Series {
     }
 }
 public class Deal{
+    public double? Mfe,Mae;
+    public string Note;
+    public EntryKind EntryType;
     public long Start,End;
     public double Entry,Exit,Qty,Fees,Net,InitialRisk;
     public int Side;
@@ -55,7 +58,7 @@ public class Deal{
     public double R{get{return InitialRisk>0?Net/InitialRisk:double.NaN;}}
 }
 public class Sample{public long T;public double E; public Sample(){} public Sample(long t,double e){T=t;E=e;}}
-public class Broker{
+public partial class Broker{
     public double Capital=10000, FeeBps=5,SlipBps=0,Leverage=1, Balance=10000,Peak=10000,MaxDD,MaxDDCash;
     public double Qty,Entry,Stop,Target,EntryFee,InitialRisk;
     public long EntryTime;
@@ -63,18 +66,41 @@ public class Broker{
     public double WantQty,WantStop,WantTarget;
     public List<Deal> Deals=new List<Deal>();
     public List<Sample> Curve=new List<Sample>();
+    const long UtcDay=1440*Time.Minute;
+    public List<Sample> DailyMarks=new List<Sample>();
+    public void MarkDay(long time,double equity){
+        long day=time-time%UtcDay;
+        Sample latest=DailyMarks.Count==0?null:DailyMarks[DailyMarks.Count-1];
+        if(latest!=null&&latest.T==day)latest.E=equity;
+        else DailyMarks.Add(new Sample(day,equity));
+    }
+    public double DailySharpe(out int count){
+        count=0;
+        double mean=0,sumSquares=0;
+        // The final mark belongs to the current, unfinished replay day.
+        for(int i=1;i<DailyMarks.Count-1;i++){
+            Sample before=DailyMarks[i-1],close=DailyMarks[i];
+            if(close.T-before.T!=UtcDay||before.E<=0)continue;
+            double dailyReturn=close.E/before.E-1;
+            double delta=dailyReturn-mean;
+            mean+=delta/++count;
+            sumSquares+=delta*(dailyReturn-mean);
+        }
+        if(count<2||sumSquares<=0)return double.NaN;
+        double volatility=Math.Sqrt(sumSquares/(count-1));
+        return volatility<1e-14?double.NaN:mean/volatility;
+    }
     public string Message="";
     public double Floating(double p){return Qty*(p-Entry);}
     public double Equity(double p){return Balance+Floating(p);}
     public void Order(int side,double qty,double stop,double target,double last){
-        if(Pending!=0)throw new Exception("已有等待下一笔成交的订单。");
-        if(side==2){if(Qty==0)throw new Exception("当前为空仓。");}
-        else{
-            if(Qty!=0)throw new Exception("已有持仓，请先平仓。");
-            if(qty<=0||double.IsNaN(qty)||double.IsInfinity(qty)||stop<0||target<0)throw new Exception("请输入有效数量或价格。");
-            if(stop>0&&(stop-last)*side>=0||target>0&&(target-last)*side<=0)throw new Exception("止损或止盈位与交易方向不符。");
+        if(side==2){
+            if(Pending!=0)throw new Exception("已有待成交单。");
+            if(Qty==0)throw new Exception("当前为空仓。");
+            Pending=side;Message="已提交平仓，等待下一笔成交";
+            return;
         }
-        Pending=side;WantQty=qty;WantStop=stop;WantTarget=target;Message="已提交，等待下一笔成交";
+        Place(new OrderPlan{Side=side,Size=qty,Stop=stop,Target=target},last);
     }
     public void SetProtection(double stop,double target,double last){
         if(Qty==0)throw new InvalidOperationException("当前没有持仓。");
@@ -90,29 +116,23 @@ public class Broker{
     void Close(Tick x,string reason){
         int side=Math.Sign(Qty);double p=Fill(x.P,-side),fee=Math.Abs(Qty)*p*FeeBps/10000,pl=Floating(p);
         Balance+=pl-fee;
-        Deals.Add(new Deal{Start=EntryTime,End=x.T,Qty=Math.Abs(Qty),Side=side,Entry=Entry,Exit=p,Fees=EntryFee+fee,Net=pl-fee-EntryFee,InitialRisk=InitialRisk,Reason=reason});
+        Deals.Add(new Deal{Start=EntryTime,End=x.T,Qty=Math.Abs(Qty),Side=side,Entry=Entry,Exit=p,
+            Fees=EntryFee+fee,Net=pl-fee-EntryFee,InitialRisk=InitialRisk,Reason=reason,
+            Mfe=Mfe,Mae=Mae,Note=PositionNote,EntryType=EntryType});
+        PositionNote=null;Mfe=Mae=null;
         Qty=Entry=EntryFee=Stop=Target=InitialRisk=0;Message=reason+"已成交";
     }
     public void Mark(Tick x,bool force){
         double e=Equity(x.P);Peak=Math.Max(Peak,e);double loss=Peak-e;MaxDDCash=Math.Max(MaxDDCash,loss);
         if(Peak>0)MaxDD=Math.Max(MaxDD,loss/Peak);
+        MarkDay(x.T,e);
         if(force||Curve.Count==0||x.T-Curve[Curve.Count-1].T>=Time.Minute)Curve.Add(new Sample(x.T,e));
     }
     public void OnTick(Tick x){
-        bool filled=false;
-        if(Pending!=0){
-            int order=Pending;Pending=0;
-            if(order==2){Close(x,"手动平仓");filled=true;}
-            else{
-                double p=Fill(x.P,order),cost=WantQty*p,fee=cost*FeeBps/10000;
-                if(cost/Leverage+fee>Balance)Message="下单失败：可用模拟保证金不足";
-                else{
-                    Qty=order*WantQty;Entry=p;EntryTime=x.T;EntryFee=fee;Balance-=fee;
-                    Stop=WantStop;Target=WantTarget;InitialRisk=Stop==0?0:Math.Abs(Entry-Stop)*WantQty;Message="开仓已成交";filled=true;
-                }
-            }
-        }
+        if(Qty!=0)TrackExcursion(x.P);
+        bool filled=Pending!=0&&Match(x);
         if(Qty!=0){
+            if(filled)TrackExcursion(x.P);
             int side=Math.Sign(Qty);
             if(Stop>0&&(x.P-Stop)*side<=0){Close(x,"止损");filled=true;}
             else if(Target>0&&(x.P-Target)*side>=0){Close(x,"止盈");filled=true;}

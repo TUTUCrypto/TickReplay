@@ -40,7 +40,7 @@ public class DataWindow:Form {
         grid.Controls.Add(Lab("本机行情缓存"),0,2);grid.Controls.Add(list,0,3);
         var f=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,FlowDirection=FlowDirection.TopDown};
         open=Btn("使用选中行情",(s,e)=>Use());var actions=Row();actions.Controls.Add(open);actions.Controls.Add(Btn("查看各段时间",(s,e)=>Details()));f.Controls.Add(actions);f.Controls.Add(info);grid.Controls.Add(f,0,4);list.DoubleClick+=(s,e)=>Use();
-        info.Text="支持多选文件。其他交易所 CSV 表头：timestamp,price,qty；请选择对应市场和品种。";
+        info.Text="支持多选。CSV 需 timestamp,price,qty，计算 CVD 还需 side（主动方向）或 isBuyerMaker。";
         RefreshList(active);FormClosing+=(s,e)=>{if(busy)e.Cancel=true;};
     }
     void RefreshList(string key){
@@ -64,6 +64,27 @@ public class DataWindow:Form {
         }
     }
     void Report(string s){if(!IsDisposed)BeginInvoke((Action)(()=>{if(busy&&(transfer==null||!transfer.IsCancellationRequested))info.Text=s;}));}
+    internal static void DownloadDay(string dir,string prefix,string sym,DateTime day,CancellationToken token,Action<string> report){
+        string date=day.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
+        string name=sym+"-trades-"+date+".zip";
+        string url="https://data.binance.vision/data/"+(prefix=="UM"?"futures/um":"spot")+"/daily/trades/"+sym+"/"+name;
+        token.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(dir);
+        string marker=Path.Combine(dir,name+".ok");
+        if(File.Exists(marker)){
+            string id=File.ReadAllText(marker).Trim();
+            if(System.Text.RegularExpressions.Regex.IsMatch(id,@"^\d+_\d+\.tape$")&&
+               File.Exists(Path.Combine(dir,id))&&File.Exists(Path.Combine(dir,Path.ChangeExtension(id,".cvd"))))return;
+        }
+        try{
+            report("正在下载 "+name);
+            string zip=ArchiveDownload.Fetch(url,Path.Combine(dir,"downloads"),token,report);
+            report("正在索引 "+name);
+            Ingest.Import(zip,dir,report,token.ThrowIfCancellationRequested,path=>File.WriteAllText(marker,Path.GetFileName(path)));
+            File.Delete(zip);
+        }catch(OperationCanceledException){throw;}
+        catch(Exception ex){throw new IOException(sym+" "+date+" 下载或导入失败："+ex.Message,ex);}
+    }
     async Task Work(bool download){
         if(busy)return;string key=null;
         try{
@@ -86,22 +107,7 @@ public class DataWindow:Form {
             pause.Enabled=download;info.Text="正在处理…";
             await Task.Run(()=>{
                 if(download)for(var d=start;d<=last;d=d.AddDays(1)){
-                    string date=d.ToString("yyyy-MM-dd"),name=sym+"-trades-"+date+".zip";
-                    string url="https://data.binance.vision/data/"+(prefix=="UM"?"futures/um":"spot")+"/daily/trades/"+sym+"/"+name;
-                    token.ThrowIfCancellationRequested();Directory.CreateDirectory(dir);
-                    string marker=Path.Combine(dir,name+".ok");
-                    if(File.Exists(marker)){
-                        string id=File.ReadAllText(marker).Trim();
-                        if(System.Text.RegularExpressions.Regex.IsMatch(id,@"^\d+(_\d+\.tape)?$")&&
-                           (File.Exists(Path.Combine(dir,id))||Directory.GetFiles(dir,id+"_*.tape").Length>0))continue;
-                    }
-                    try{
-                        Report("正在下载 "+name);
-                        string zip=ArchiveDownload.Fetch(url,Path.Combine(dir,"downloads"),token,Report);
-                        Report("正在索引 "+name);
-                        Ingest.Import(zip,dir,Report,token.ThrowIfCancellationRequested,path=>File.WriteAllText(marker,Path.GetFileName(path)));
-                        File.Delete(zip);
-                    }catch(OperationCanceledException){throw;}catch(Exception ex){throw new IOException(date+" 下载或导入失败："+ex.Message,ex);}
+                    DownloadDay(dir,prefix,sym,d,token,Report);
                 }
                 else foreach(var path in files){Report("正在导入 "+Path.GetFileName(path));Ingest.Import(path,dir,Report);}
             });
