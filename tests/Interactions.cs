@@ -64,6 +64,12 @@ class Interactions {
             Mouse(c,"Down",30,Get<Rectangle>(c,"volumePane").Y+10);Paint(c,bmp);vol=Get<Rectangle>(c,"volumePane");Drag(c,50,vol.Y,50,vol.Y-12);Paint(c,bmp);Check(Get<Rectangle>(c,"volumePane").Height==vol.Height+12,"resize volume");
             var current=c.S.B[c.S.B.Count-1];c.S.Add(new Bar(current.T,current.End,new Tick(current.T,current.C,4)));Paint(c,bmp);
             Check(c.S.B[c.S.B.Count-1].V==current.V+4,"partial volume advances on tick");
+            c.ContractCvd=new CvdSeries("1m");c.SpotCvd=new CvdSeries("1m");Paint(c,bmp);
+            var spot=Get<Rectangle>(c,"spotPane");
+            Drag(c,45,spot.Y,45,spot.Y-12);Paint(c,bmp);
+            Check(Get<Rectangle>(c,"spotPane").Height==spot.Height+12,"resize spot CVD");
+            Mouse(c,"Down",30,Get<Rectangle>(c,"contractPane").Y+10);Paint(c,bmp);
+            Check(Get<Rectangle>(c,"contractPane").Height==21&&!c.Panes.SpotFolded,"independent CVD folding");
             Console.WriteLine("PASS: editable long/short risk/reward, volume aggregation and pane.");
             Console.WriteLine("PASS: mouse navigation, editable drawings, independent panes, long/short protection.");
         }

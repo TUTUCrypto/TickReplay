@@ -13,11 +13,80 @@ class Checks {
     static void Equal(double a,double b,string name){Ok(Math.Abs(a-b)<1e-7*Math.Max(1,Math.Abs(a)),name+": "+a+" vs "+b);}
     static object Call(object a,string fn,params object[] args){return a.GetType().GetMethod(fn,BindingFlags.Instance|BindingFlags.NonPublic).Invoke(a,args);}
     static T Field<T>(object o,string n){return (T)o.GetType().GetField(n,BindingFlags.NonPublic|BindingFlags.Instance).GetValue(o);}
+    static void CheckSpeed(App app){
+        var slider=Field<TrackBar>(app,"speed");
+        var label=Field<Label>(app,"speedLabel");
+        slider.Focus();
+        foreach(var key in new[]{Keys.Up,Keys.Down}){
+            var msg=Message.Create(slider.Handle,0x100,(IntPtr)key,IntPtr.Zero);
+            Ok(slider.PreProcessMessage(ref msg),"speed arrow handled");
+            Equal(Field<double>(app,"rate"),key==Keys.Up?2:1,"speed shortcut direction");
+        }
+        slider.Value=slider.Maximum;
+        Equal(Field<double>(app,"rate"),1000,"speed slider");
+        Ok(label.Text=="1000×","speed label");
+        slider.Value=2;
+    }
+    static void CheckDailySharpe(){
+        var b=new Broker();
+        long day=1440*Time.Minute;
+        int count;
+        b.MarkDay(0,95);b.MarkDay(1,100);b.MarkDay(day,110);
+        Ok(double.IsNaN(b.DailySharpe(out count))&&count==0,"exclude open day");
+        b.MarkDay(2*day,110);b.MarkDay(3*day,101);
+        Equal(b.DailySharpe(out count),1/Math.Sqrt(2),"sample daily Sharpe");
+        Ok(count==2,"two complete consecutive returns");
+        b.MarkDay(6*day,99);b.MarkDay(7*day,96);
+        b.DailySharpe(out count);Ok(count==3,"exclude data gap");
+        b=new Broker();for(int i=0;i<4;i++)b.MarkDay(i*day,100);
+        Ok(double.IsNaN(b.DailySharpe(out count))&&count==2,"zero volatility");
+    }
+    static DeltaBar Candle(CvdSeries series,long t){
+        DeltaBar bar;
+        Ok(series.TryGet(t,out bar),"CVD candle missing");
+        return bar;
+    }
+    static void CheckCvd(string dir){
+        long t=Time.Us(new DateTime(2026,9,28)),minute=Time.Minute;
+        string path=Path.Combine(dir,"flow.csv"),folder=Path.Combine(dir,"flow");
+        File.WriteAllLines(path,new[]{"timestamp,price,qty",t+",10,3",t+",11,5",(t+9)+",9,4",(t+minute)+",8,1"});
+        Ingest.Import(path,folder,s=>{});
+        long[] days={t/CvdFeed.Day};
+        Ok(CvdWindow.Missing(folder,days).Length==1,"legacy tape needs sides");
+        File.WriteAllLines(path,new[]{"timestamp,price,qty,is_buyer_maker",t+",10,3,false",t+",11,5,true",(t+9)+",9,4,false",(t+minute)+",8,1,true"});
+        Ingest.Import(path,folder,s=>{});
+        Ok(CvdWindow.Missing(folder,days).Length==0,"backfill directions on identical tape");
+        using(var tape=new Tape(folder))
+        using(var flow=new CvdFeed(tape,0)){
+            flow.Build("1m","15m",1);
+            Equal(Candle(flow.Views[0],t).C,3,"same-time future contract tick hidden");
+            flow.Advance(2);
+            Equal(Candle(flow.Views[0],t).C,-2,"maker buyer is aggressive sell");
+            flow.Advance(tape.Count,t+8);
+            Equal(Candle(flow.Views[0],t).C,-2,"no future spot tick");
+            flow.Advance(tape.Count,t+9);
+            Equal(Candle(flow.Views[0],t).C,2,"spot timestamp boundary");
+            flow.Advance(tape.Count);
+            var a=Candle(flow.Views[0],t);
+            Ok(a.O==0&&a.H==3&&a.L==-2&&a.C==2,"intraminute path");
+            var b=Candle(flow.Views[0],t+minute);
+            Ok(b.O==2&&b.H==2&&b.L==1&&b.C==1,"carry across minutes");
+            flow.Build("1m","15m",4);
+            var all=Candle(flow.Views[1],t);
+            Ok(all.O==0&&all.H==3&&all.L==-2&&all.C==1,"minute index preserves extremes");
+        }
+        string spot=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"data","SPOT-TESTUSDT");
+        File.WriteAllLines(path,new[]{"1,19,1,19,"+(t+1000000)+",True,True","2,20,4,80,"+(t+2000000)+",False,True",
+            "3,20,7,140,"+(t+23*60*minute)+",False,True"});
+        Ingest.Import(path,spot,s=>{});
+        Console.WriteLine("PASS: CVD directions, legacy upgrade, partial ticks, timestamp alignment, OHLC and intervals.");
+    }
     static void Ui(){
         using(var app=new App()){
             app.ShowInTaskbar=false;app.WindowState=FormWindowState.Normal;app.StartPosition=FormStartPosition.Manual;
             app.Location=new Point(-30000,-30000);app.Show();Application.DoEvents();
             var tape=Field<Tape>(app,"tape");var charts=Field<Chart[]>(app,"charts");var broker=Field<Broker>(app,"broker");
+            CheckSpeed(app);
             Ok(tape.Count>1000,"real archive");long i=Field<long>(app,"idx");
             string result=string.Format("real trades={0}; minute bars={1}; start cursor={2}",tape.Count,tape.Minutes.Count,i);Console.WriteLine(result);
             foreach(var chart in charts){Equal(chart.S.B.Last().C,tape.At(i).P,"chart last");}
@@ -50,6 +119,17 @@ class Checks {
             while(charts[0].S.B.Last().T==prev)Call(app,"PlayFrame");
             Ok(Field<Tape>(app,"tape").At(Field<long>(app,"idx")-1).T<charts[0].S.B.Last().T,"first tick of next candle");
             app.WindowState=FormWindowState.Normal;app.Size=new Size(1366,850);app.PerformLayout();
+            Call(app,"SetCvd","");
+            Ok(charts[0].ContractCvd!=null&&charts[0].SpotCvd==null,"contract only");
+            Call(app,"SetCvd","TESTUSDT");
+            long t=Time.Bucket(Field<Tape>(app,"tape").At(0).T,"1d");
+            Equal(Candle(charts[1].SpotCvd,t).C,3,"spot headerless trade direction");
+            DeltaBar future;
+            Ok(!charts[0].SpotCvd.TryGet(t+23*60*Time.Minute,out future),"future spot candle hidden");
+            Field<ComboBox[]>(app,"frames")[1].Text="1h";Call(app,"Frame",1);
+            Equal(Candle(charts[1].SpotCvd,t).C,3,"spot rebuild");
+            Call(app,"Save");Call(app,"Open","UM-AMDUSDT");
+            Ok(charts.All(c=>c.ContractCvd!=null&&c.SpotCvd!=null),"restore paired CVD panes");
             using(var preview=new Bitmap(app.Width,app.Height)){app.DrawToBitmap(preview,new Rectangle(0,0,app.Width,app.Height));preview.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"ui.png"));}
             Field<Tape>(app,"tape").Dispose();
         }
@@ -89,6 +169,7 @@ class Checks {
     }
     static void Verify(string[] args){
         string dir=args[0],archive=args[1];Directory.CreateDirectory(dir);
+        OrderChecks.Run(dir);
         string demo=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"data","UM-AMDUSDT");
         Console.WriteLine(Ingest.Import(archive,demo,s=>{}));
         var cache=Path.Combine(dir,"small");string csv=Path.Combine(dir,"small.csv");
@@ -125,6 +206,6 @@ class Checks {
         Ok(bkr.MaxDD>0&&bkr.Qty==0,"tick drawdown");bkr.Order(1,100000,0,0,99);bkr.OnTick(new Tick(t,99,1));Ok(bkr.Qty==0,"margin reject");
         var market=CacheMarket.Read(dir).Single(m=>m.Key=="small");Ok(market.First==t&&market.Last==t+Time.Minute+4&&market.Count==6&&market.Segments.Count==2,"cache range coverage");
         Ok(Time.AxisStamp(t,true)=="01-31 周五 23:59"&&Time.AxisStamp(t+Time.Minute,false)=="25-02-01 周六","UTC weekday rollover");
-        DownloadChecks.Run(dir,archive);Interactions.Run();Ui();if(args.Length>2)CheckLegacy(args[2]);CheckProjects();Console.WriteLine("PASS");
+        CheckDailySharpe();CheckCvd(dir);DownloadChecks.Run(dir,archive);Interactions.Run();Ui();if(args.Length>2)CheckLegacy(args[2]);CheckProjects();Console.WriteLine("PASS");
     }
 }
